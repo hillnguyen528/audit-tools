@@ -40,6 +40,11 @@ powershell -ExecutionPolicy Bypass -File .\UsbReport.ps1 -NoElevate
 
 Nếu file tải từ Internet bị chặn ("file is not digitally signed"), chạy thêm `Unblock-File .\UsbReport.ps1` trước.
 
+**Lỗi font tiếng Việt:** Windows PowerShell 5.1 đọc file không có BOM UTF-8 theo bảng mã ANSI, làm vỡ chữ có dấu
+(hay gặp khi copy nội dung từ GitHub rồi lưu bằng Notepad). Script tự phát hiện trường hợp này và đọc lại chính nó
+theo UTF-8. Nếu trên màn hình vẫn lỗi dấu, hãy chạy trong **Windows Terminal** hoặc đổi font cửa sổ PowerShell sang
+*Consolas*/*Cascadia Mono*. File `.txt` trên Desktop luôn được lưu UTF-8 nên mở bằng Notepad sẽ đúng dấu.
+
 ### Nội dung báo cáo
 
 | Mục | Nội dung |

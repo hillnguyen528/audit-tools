@@ -18,19 +18,32 @@
 #>
 param(
     [int]$Timeline = 50,
-    [switch]$NoElevate
+    [switch]$NoElevate,
+    [string]$SelfPath    # internal: path of this file when re-run as UTF-8
 )
 
 $ErrorActionPreference = 'Continue'
+
+# ---------- Fix encoding (keep this block ASCII-only) ----------
+# Windows PowerShell 5.1 reads a script without a UTF-8 BOM as ANSI, which breaks
+# every Vietnamese string (e.g. file re-saved by Notepad or copied from GitHub).
+# Detect that and re-run the file decoded as UTF-8.
+if ('ắ'.Length -ne 1 -and $PSCommandPath) {
+    $code = [IO.File]::ReadAllText($PSCommandPath, [Text.Encoding]::UTF8)
+    & ([scriptblock]::Create($code)) -Timeline $Timeline -NoElevate:$NoElevate -SelfPath $PSCommandPath
+    return
+}
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+$me = if ($SelfPath) { $SelfPath } else { $PSCommandPath }
 
 # ---------- Tự nâng quyền Admin ----------
 $isAdmin = (New-Object Security.Principal.WindowsPrincipal(
     [Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin -and -not $NoElevate) {
+if (-not $isAdmin -and -not $NoElevate -and $me) {
     try {
         Start-Process powershell.exe -Verb RunAs -ArgumentList (
-            "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$PSCommandPath`" -Timeline $Timeline")
+            "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$me`" -Timeline $Timeline")
         return
     } catch {
         Write-Warning 'Không có quyền Admin: báo cáo sẽ thiếu phần event log.'
