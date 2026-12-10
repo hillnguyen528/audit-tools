@@ -40,10 +40,22 @@ powershell -ExecutionPolicy Bypass -File .\UsbReport.ps1 -NoElevate
 
 Nếu file tải từ Internet bị chặn ("file is not digitally signed"), chạy thêm `Unblock-File .\UsbReport.ps1` trước.
 
-**Lỗi font tiếng Việt:** Windows PowerShell 5.1 đọc file không có BOM UTF-8 theo bảng mã ANSI, làm vỡ chữ có dấu
-(hay gặp khi copy nội dung từ GitHub rồi lưu bằng Notepad). Script tự phát hiện trường hợp này và đọc lại chính nó
-theo UTF-8. Nếu trên màn hình vẫn lỗi dấu, hãy chạy trong **Windows Terminal** hoặc đổi font cửa sổ PowerShell sang
-*Consolas*/*Cascadia Mono*. File `.txt` trên Desktop luôn được lưu UTF-8 nên mở bằng Notepad sẽ đúng dấu.
+```powershell
+# In màn hình không dấu / ép in có dấu / không tự mở Notepad
+powershell -ExecutionPolicy Bypass -File .\UsbReport.ps1 -NoDiacritics
+powershell -ExecutionPolicy Bypass -File .\UsbReport.ps1 -Unicode
+powershell -ExecutionPolicy Bypass -File .\UsbReport.ps1 -NoOpen
+```
+
+**Hiển thị tiếng Việt:**
+
+- **Cửa sổ PowerShell cũ (màu xanh, conhost):** font mặc định thường thiếu chữ tiếng Việt có dấu, nên chữ hiện
+  thành ô vuông hoặc dấu `?`. Vì vậy script tự **in màn hình KHÔNG DẤU** và **tự mở file `.txt` CÓ DẤU bằng Notepad**.
+- **Windows Terminal, PowerShell ISE, VS Code:** in màn hình có dấu bình thường.
+  Script nhận biết qua biến `WT_SESSION` / `TERM_PROGRAM` / tên host.
+- **File không có BOM UTF-8:** Windows PowerShell 5.1 đọc file không có BOM theo bảng mã ANSI, làm vỡ mọi chữ có dấu
+  (hay gặp khi copy nội dung từ GitHub rồi lưu bằng Notepad). Script tự phát hiện và đọc lại chính nó theo UTF-8.
+- **File `.txt`** trên Desktop luôn lưu UTF-8 có dấu đầy đủ.
 
 ### Nội dung báo cáo
 

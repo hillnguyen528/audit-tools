@@ -19,10 +19,15 @@
 param(
     [int]$Timeline = 50,
     [switch]$NoElevate,
-    [string]$SelfPath    # internal: path of this file when re-run as UTF-8
+    [switch]$NoDiacritics,   # in man hinh KHONG DAU (file .txt van co dau)
+    [switch]$Unicode,        # ep in man hinh CO DAU
+    [switch]$NoOpen,         # khong tu mo file .txt bang Notepad
+    [string]$SelfPath        # internal: path of this file when re-run as UTF-8
 )
 
 $ErrorActionPreference = 'Continue'
+$passArgs = "-Timeline $Timeline" +
+    $(if ($NoDiacritics) { ' -NoDiacritics' }) + $(if ($Unicode) { ' -Unicode' }) + $(if ($NoOpen) { ' -NoOpen' })
 
 # ---------- Fix encoding (keep this block ASCII-only) ----------
 # Windows PowerShell 5.1 reads a script without a UTF-8 BOM as ANSI, which breaks
@@ -30,11 +35,35 @@ $ErrorActionPreference = 'Continue'
 # Detect that and re-run the file decoded as UTF-8.
 if ('ắ'.Length -ne 1 -and $PSCommandPath) {
     $code = [IO.File]::ReadAllText($PSCommandPath, [Text.Encoding]::UTF8)
-    & ([scriptblock]::Create($code)) -Timeline $Timeline -NoElevate:$NoElevate -SelfPath $PSCommandPath
+    & ([scriptblock]::Create($code)) -Timeline $Timeline -NoElevate:$NoElevate `
+        -NoDiacritics:$NoDiacritics -Unicode:$Unicode -NoOpen:$NoOpen -SelfPath $PSCommandPath
     return
 }
-try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 $me = if ($SelfPath) { $SelfPath } else { $PSCommandPath }
+
+# ---------- Console hiển thị tiếng Việt ----------
+# Cửa sổ PowerShell cũ (conhost) thường dùng font không có đủ chữ tiếng Việt có dấu,
+# nên chữ bị thành ô vuông / dấu ?. Windows Terminal, ISE, VS Code thì hiển thị đúng.
+# => Ở conhost: in màn hình KHÔNG DẤU, file .txt vẫn CÓ DẤU và tự mở bằng Notepad.
+$inModernHost = $env:WT_SESSION -or $env:TERM_PROGRAM -or ($Host.Name -ne 'ConsoleHost')
+$plainConsole = $NoDiacritics -or (-not $Unicode -and -not $inModernHost)
+if (-not $plainConsole) { try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { } }
+
+function Remove-Diacritics([string]$s) {
+    if (-not $s) { return $s }
+    $d = $s.Normalize([Text.NormalizationForm]::FormD)
+    $b = New-Object System.Text.StringBuilder
+    foreach ($c in $d.ToCharArray()) {
+        if ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($c) -ne [Globalization.UnicodeCategory]::NonSpacingMark) {
+            [void]$b.Append($c)
+        }
+    }
+    $b.ToString().Normalize([Text.NormalizationForm]::FormC).Replace([char]0x111, 'd').Replace([char]0x110, 'D')
+}
+function Say([string]$Text = '', [string]$Color = '') {
+    if ($plainConsole) { $Text = Remove-Diacritics $Text }
+    if ($Color) { Write-Host $Text -ForegroundColor $Color } else { Write-Host $Text }
+}
 
 # ---------- Tự nâng quyền Admin ----------
 $isAdmin = (New-Object Security.Principal.WindowsPrincipal(
@@ -43,16 +72,16 @@ $isAdmin = (New-Object Security.Principal.WindowsPrincipal(
 if (-not $isAdmin -and -not $NoElevate -and $me) {
     try {
         Start-Process powershell.exe -Verb RunAs -ArgumentList (
-            "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$me`" -Timeline $Timeline")
+            "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$me`" $passArgs")
         return
     } catch {
-        Write-Warning 'Không có quyền Admin: báo cáo sẽ thiếu phần event log.'
+        Say 'Không có quyền Admin: báo cáo sẽ thiếu phần event log.' 'Yellow'
     }
 }
 
 # ---------- Tiện ích ----------
 $sb = New-Object System.Text.StringBuilder
-function Add-Line([string]$Text = '') { [void]$sb.AppendLine($Text); Write-Host $Text }
+function Add-Line([string]$Text = '') { [void]$sb.AppendLine($Text); Say $Text }
 function Add-Section([string]$Title) {
     $bar = '=' * 90
     Add-Line ''; Add-Line $bar; Add-Line " $Title"; Add-Line $bar
@@ -100,7 +129,7 @@ $LogUmdf      = 'Microsoft-Windows-DriverFrameworks-UserMode/Operational'
 $LoggerCsv    = Join-Path $env:ProgramData 'UsbLogger\usb_log.csv'
 $timelineRows = New-Object System.Collections.Generic.List[object]
 
-Write-Host 'Đang thu thập dữ liệu, vui lòng chờ...' -ForegroundColor Cyan
+Say 'Đang thu thập dữ liệu, vui lòng chờ...' 'Cyan'
 
 # ---------- 0. PnP: danh sách thiết bị + mốc thời gian ----------
 $devices = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
@@ -323,5 +352,12 @@ $desktop = [Environment]::GetFolderPath('Desktop')
 if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = $env:TEMP }
 $outFile = Join-Path $desktop ("USB_Report_{0}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
 $sb.ToString() | Out-File -LiteralPath $outFile -Encoding UTF8 -Width 400
-Write-Host ''
-Write-Host "Đã lưu báo cáo: $outFile" -ForegroundColor Green
+Say ''
+Say "Đã lưu báo cáo (có dấu): $outFile" 'Green'
+if ($plainConsole) {
+    Say 'Màn hình đang in KHÔNG DẤU để tránh lỗi font. Xem bản CÓ DẤU trong file .txt ở trên.' 'Yellow'
+    Say '(Muốn in có dấu: chạy trong Windows Terminal, hoặc thêm -Unicode vào lệnh.)' 'Yellow'
+    if (-not $NoOpen -and $IsWindows -ne $false) {
+        try { Start-Process notepad.exe -ArgumentList "`"$outFile`"" } catch { }
+    }
+}
