@@ -1,16 +1,22 @@
 # audit-tools
 
-Bộ script nhỏ để kiểm tra (audit) máy Windows. Hiện có:
+Bộ script nhỏ để kiểm tra (audit) máy tính và mạng đang kết nối. Hiện có:
 
 | Thư mục | Script | Dùng để |
 |---|---|---|
 | [`usb/`](usb/) | `UsbReport.ps1` | **1 lệnh** in báo cáo đầy đủ lịch sử USB đã từng cắm vào máy (đọc dấu vết Windows tự ghi sẵn, không cần cài trước). |
 | [`usb/`](usb/) | `UsbLogger.ps1` | Cài một tác vụ chạy ngầm ghi log **mỗi lần** cắm/rút USB từ nay về sau, để đếm chính xác. |
+| [`network/`](network/) | `netcheck.py` | **1 lệnh** kiểm tra mạng đang kết nối: gateway, DNS, DHCP, captive portal, đoán hãng firewall/router, cổng quản trị đang mở, trang web quản trị, ghi chú bảo mật. |
 
-> ⚠️ Chỉ dùng trên máy của bạn hoặc máy bạn được giao quyền kiểm tra. Cả hai script chỉ **đọc** dữ liệu
+> ⚠️ Chỉ dùng trên máy / mạng của bạn hoặc nơi bạn được giao quyền kiểm tra. Các script USB chỉ **đọc** dữ liệu
 > (riêng `UsbLogger.ps1 -Install` có tạo 1 Scheduled Task và 1 thư mục log, gỡ được bằng `-Uninstall`).
+> `netcheck.py` chỉ kết nối tới **đúng 1 IP gateway** (không quét cả mạng), nhưng vẫn là thao tác dò cổng:
+> chỉ chạy trên mạng bạn được phép kiểm tra.
 
-Yêu cầu: Windows 10/11 (hoặc Windows Server 2016+), Windows PowerShell 5.1 có sẵn. Không cần cài thêm gì.
+Yêu cầu:
+
+- Script USB: Windows 10/11 (hoặc Windows Server 2016+), Windows PowerShell 5.1 có sẵn. Không cần cài thêm gì.
+- `netcheck.py`: Python 3.8+ (chỉ dùng thư viện chuẩn), chạy trên **macOS, Linux, Windows**. Không cần `pip install`.
 
 ---
 
@@ -163,7 +169,156 @@ File log: `C:\ProgramData\UsbLogger\usb_log.csv` (mở bằng Excel được). M
 
 ---
 
-## Kiểm tra thủ công (không dùng script)
+## 3. netcheck.py — kiểm tra mạng đang kết nối (gateway, firewall, captive portal)
+
+Dùng khi vừa vào một mạng (công ty, khách sạn, quán cà phê, Wi-Fi khách…) và muốn biết nhanh:
+router/firewall là hãng gì, trang quản trị ở đâu, có cổng quản trị nguy hiểm nào mở cho cả LAN không,
+và mạng có captive portal (trang đăng nhập bắt buộc) hay không.
+
+### Cách dùng
+
+```bash
+python3 network/netcheck.py                     # kiểm tra đầy đủ
+python3 network/netcheck.py --json              # xuất JSON (để lưu / xử lý tiếp)
+python3 network/netcheck.py --no-public-ip      # không gọi dịch vụ ngoài để lấy IP public
+python3 network/netcheck.py --gateway 192.168.1.1   # kiểm tra IP khác thay vì default gateway
+python3 network/netcheck.py --timeout 1         # timeout mỗi kết nối (giây, mặc định 2)
+python3 network/netcheck.py --online-oui        # tra hãng theo MAC qua api.macvendors.com nếu bảng nội bộ không có
+```
+
+Trên Windows dùng `py network\netcheck.py` hoặc `python network\netcheck.py`. Không cần quyền Admin/root.
+
+| Tuỳ chọn | Ý nghĩa |
+|---|---|
+| `--gateway IP` | IP cần kiểm tra. Mặc định tự lấy default gateway của máy. |
+| `--timeout N` | Timeout mỗi kết nối TCP, tính bằng giây (mặc định `2`). Riêng phần đọc trang web dùng `N + 3`. |
+| `--no-public-ip` | Không gọi `api.ipify.org`. |
+| `--online-oui` | Nếu MAC gateway không có trong bảng OUI nội bộ, tra qua `api.macvendors.com` (chỉ gửi **3 byte đầu** của MAC, không gửi cả MAC). Mặc định tắt. |
+| `--json` | In toàn bộ kết quả dạng JSON thay vì báo cáo chữ. |
+
+### Ví dụ kết quả
+
+```text
+========================================================================
+ MẠNG HIỆN TẠI
+========================================================================
+  Hệ điều hành          : Darwin
+  Interface             : en0
+  IP máy này            : 192.168.88.50
+  Gateway               : 192.168.88.1
+  DNS                   : 8.8.8.8, 8.8.4.4
+  DHCP dhcp_server      : 192.168.88.1
+  DHCP subnet_mask      : 255.255.255.0
+  DHCP lease_seconds    : 600
+
+========================================================================
+ CAPTIVE PORTAL (trang đăng nhập bắt buộc)
+========================================================================
+  Apple      HTTP 200  OK
+  Google     HTTP 204  OK
+  Microsoft  HTTP 200  OK
+
+  => KHÔNG có captive portal.
+
+========================================================================
+ FIREWALL / ROUTER 192.168.88.1
+========================================================================
+  MAC                   : 74:4D:28:xx:xx:xx
+  Hãng theo MAC         : MikroTik
+  Đoán hãng             : MikroTik RouterOS
+    - MAC thuộc hãng MikroTik
+    - cổng 8291 (Winbox) mở -> MikroTik
+
+  Cổng đang mở:
+       53/tcp  DNS
+      443/tcp  HTTPS (web quản trị / VPN?)
+     2000/tcp  MikroTik Bandwidth Test
+     8291/tcp  MikroTik Winbox
+
+  Trang web quản trị:
+    - Cổng 443:
+        TLS     : lỗi bắt tay (TLS_ALERT_HANDSHAKE_FAILURE)
+        => Cổng mở nhưng không vào được bằng trình duyệt.
+
+========================================================================
+ GHI CHÚ BẢO MẬT
+========================================================================
+  - Winbox (8291) mở cho cả LAN: nên giới hạn IP quản trị và cập nhật RouterOS (từng có lỗ hổng CVE-2018-14847).
+  - MikroTik Bandwidth Test (2000) đang mở: tắt nếu không dùng.
+```
+
+### Nội dung báo cáo
+
+| Mục | Nội dung |
+|---|---|
+| Mạng hiện tại | Hệ điều hành, interface, IP máy, default gateway, DNS server, thông tin DHCP (DHCP server, subnet mask, domain, thời gian lease), IP public |
+| Captive portal | Kết quả gọi 3 URL kiểm tra kết nối của Apple / Google / Microsoft, URL trang đăng nhập nếu bị chuyển hướng, DHCP option 114 |
+| Firewall / router | MAC gateway, hãng theo MAC, **hãng đoán được** kèm bằng chứng |
+| Cổng đang mở | Các cổng quản trị / dịch vụ hay gặp trên router & firewall đang mở trên gateway |
+| Trang web quản trị | Với mỗi cổng web: phiên bản TLS, chứng chỉ (subject, issuer, ngày hết hạn), URL, mã HTTP, header `Server`, tiêu đề trang, chuyển hướng |
+| Ghi chú bảo mật | Telnet/FTP mở, Winbox/RouterOS API mở cho LAN, trang quản trị qua HTTP không mã hoá, TLS 1.0/1.1 lỗi thời… |
+
+### Cơ chế hoạt động
+
+1. **Lấy thông tin mạng bằng lệnh có sẵn của hệ điều hành:**
+
+   | Thông tin | macOS | Linux | Windows |
+   |---|---|---|---|
+   | Default gateway, interface | `route -n get default` | `ip route show default` | `Get-NetRoute 0.0.0.0/0` (dự phòng `route print`) |
+   | DNS | `scutil --dns` | `resolvectl dns` hoặc `/etc/resolv.conf` | `Get-DnsClientServerAddress` |
+   | DHCP | `ipconfig getpacket <iface>` (kể cả option 114) | — | `Win32_NetworkAdapterConfiguration` |
+   | MAC gateway | `ping` 1 gói rồi `arp -n` | `ping` 1 gói rồi `arp -n` | `ping` 1 gói rồi `arp -a` |
+
+   IP máy được lấy bằng cách `connect()` một socket UDP tới `8.8.8.8:53` rồi đọc IP nguồn (không gửi gói tin nào).
+
+2. **Captive portal:** gửi HTTP (không theo chuyển hướng) tới:
+   - `http://captive.apple.com/hotspot-detect.html` → mong đợi `200` + chữ `Success`
+   - `http://connectivitycheck.gstatic.com/generate_204` → mong đợi `204`
+   - `http://www.msftconnecttest.com/connecttest.txt` → mong đợi `200` + `Microsoft Connect Test`
+
+   Nếu bị trả về `3xx` kèm `Location` → **có captive portal** (in URL). Nếu mã/nội dung khác mong đợi → mạng đang chặn hoặc sửa nội dung.
+   Trên macOS còn đọc thêm **DHCP option 114** (RFC 8910, URL captive portal do DHCP cấp).
+
+3. **Hãng theo MAC:** so 3 byte đầu MAC (OUI) với bảng nội bộ (MikroTik, Fortinet, Ubiquiti, Sophos, Palo Alto, DrayTek, Cisco Meraki, Netgate).
+   Nếu bit "locally administered" bật → MAC ngẫu nhiên/tự đặt, không xác định được hãng.
+
+4. **Dò cổng trên gateway** (TCP connect, 16 luồng song song), chỉ các cổng sau:
+
+   `21` FTP · `22` SSH · `23` Telnet · `53` DNS · `80` / `443` / `4433` / `4443` / `8080` / `8443` / `8888` / `9443` web ·
+   `541` Fortinet FGFM · `1723` PPTP · `2000` MikroTik Bandwidth Test · `4444` Sophos UTM WebAdmin ·
+   `8090` Sophos captive portal · `8291` MikroTik Winbox · `8728` / `8729` MikroTik API · `10443` Fortinet SSL-VPN
+
+5. **Đọc trang web quản trị:** với mỗi cổng web đang mở, thử TLS trước (bỏ kiểm tra chứng chỉ, chấp nhận cả TLS 1.0 / cipher cũ vì router cũ hay dùng),
+   lấy phiên bản TLS và chứng chỉ, rồi `GET /`. Nếu TLS lỗi thì thử HTTP thường.
+
+6. **Đoán hãng:** gom bằng chứng từ MAC, cổng đặc trưng (8291 → MikroTik, 4444 → Sophos, 541/10443 → Fortinet) và từ khoá trong
+   chứng chỉ / header `Server` / tiêu đề / nội dung trang (MikroTik, FortiGate, pfSense, OPNsense, Sophos, SonicWall, Palo Alto, UniFi,
+   DrayTek, WatchGuard, Check Point, Zyxel, Cisco, Juniper, OpenWrt, TP-Link). Hãng có nhiều bằng chứng nhất được chọn.
+
+### Dữ liệu gửi ra ngoài
+
+| Đích | Khi nào | Gửi gì | Tắt bằng |
+|---|---|---|---|
+| Gateway (hoặc IP `--gateway`) | luôn | ping 1 gói, TCP connect tới các cổng trên, `GET /` ở cổng web | — |
+| `captive.apple.com`, `connectivitycheck.gstatic.com`, `www.msftconnecttest.com` | luôn | 1 request HTTP mỗi nơi | — |
+| `api.ipify.org` | mặc định | 1 request HTTPS để lấy IP public | `--no-public-ip` |
+| `api.macvendors.com` | chỉ khi dùng `--online-oui` và bảng nội bộ không có | 3 byte đầu MAC (OUI) | mặc định tắt |
+
+User-Agent của mọi request: `netcheck/1.0`.
+
+### Giới hạn
+
+- Chỉ kiểm tra **TCP** và chỉ các cổng trong danh sách trên, không phải port scan đầy đủ. Muốn quét sâu hơn dùng `nmap`.
+- "Cổng mở" là nhìn **từ máy đang chạy script** (từ LAN). Không cho biết cổng có mở ra Internet (WAN) hay không.
+- Đoán hãng dựa trên dấu hiệu, có thể sai nếu thiết bị đổi MAC, đổi trang đăng nhập hoặc chặn truy cập quản trị từ LAN.
+- Bảng OUI nội bộ chỉ có một số hãng router/firewall phổ biến; hãng khác sẽ để trống (dùng `--online-oui` để tra thêm).
+- Đọc chứng chỉ dùng hàm nội bộ của CPython (`ssl._ssl._test_decode_cert`); trên bản Python khác có thể không hiện subject/issuer.
+- Linux chưa đọc thông tin DHCP. Mạng chỉ có IPv6 chưa được hỗ trợ.
+- Nếu đang bật VPN, default gateway có thể là gateway của VPN.
+
+---
+
+## Kiểm tra USB thủ công (không dùng script)
 
 | Muốn xem | Cách |
 |---|---|
