@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 netcheck.py - kiểm tra nhanh mạng đang kết nối: gateway, DNS, captive portal,
-và firewall/router (hãng, trang quản trị, cổng quản trị đang mở).
+firewall/router (hãng, trang quản trị, cổng quản trị đang mở), phiên bản firmware
+và lỗ hổng đã biết (CVE).
 
 Chỉ dùng thư viện chuẩn Python 3.8+. Chạy được trên macOS, Linux, Windows.
 Chỉ kiểm tra ĐÚNG gateway (hoặc IP truyền vào --gateway), KHÔNG quét cả mạng.
@@ -10,6 +11,8 @@ Chỉ kiểm tra ĐÚNG gateway (hoặc IP truyền vào --gateway), KHÔNG qué
     python3 netcheck.py --json          # xuất JSON
     python3 netcheck.py --no-public-ip  # không hỏi dịch vụ ngoài để lấy IP public
     python3 netcheck.py --gateway 192.168.1.1
+    python3 netcheck.py --online-cve    # tra thêm CVE mới nhất trên NVD
+    python3 netcheck.py --fw-version 6.48.6   # tự nhập phiên bản nếu không dò ra
 """
 import argparse
 import http.client
@@ -19,10 +22,13 @@ import platform
 import re
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -88,6 +94,7 @@ FINGERPRINTS = [
     ("Zyxel", r"zyxel|zywall"),
     ("Cisco", r"cisco|meraki|asa "),
     ("Juniper", r"juniper|junos"),
+    ("Ruijie Reyee", r"ruijie|reyee|eweb-ehr"),
     ("OpenWrt", r"openwrt|luci"),
     ("TP-Link", r"tp-link|tplink|omada"),
 ]
@@ -325,16 +332,16 @@ def tls_info(host, port, timeout):
         return {"tls_error": str(e)}
 
 
-def http_info(host, port, use_tls, timeout):
+def http_info(host, port, use_tls, timeout, path="/"):
     scheme = "https" if use_tls else "http"
     url = f"{scheme}://{host}" + ("" if port in (80, 443) and
-                                  ((port == 443) == use_tls) else f":{port}") + "/"
+                                  ((port == 443) == use_tls) else f":{port}") + path
     try:
         if use_tls:
             conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=_ssl_ctx())
         else:
             conn = http.client.HTTPConnection(host, port, timeout=timeout)
-        conn.request("GET", "/", headers={"User-Agent": UA})
+        conn.request("GET", path, headers={"User-Agent": UA})
         r = conn.getresponse()
         body = r.read(65536).decode("utf-8", "replace")
         conn.close()
@@ -342,7 +349,7 @@ def http_info(host, port, use_tls, timeout):
         return {"url": url, "status": r.status, "server": r.getheader("Server"),
                 "location": r.getheader("Location"),
                 "title": re.sub(r"\s+", " ", t.group(1)).strip() if t else None,
-                "_body": body[:4000]}
+                "_body": body[:4000], "_full": body}
     except Exception as e:  # noqa: BLE001
         return {"url": url, "error": str(e)[:120]}
 
@@ -357,6 +364,8 @@ def probe_web(host, port, timeout):
         plain = http_info(host, port, False, timeout)
         if "status" in plain:
             res["http"] = plain
+    if res.get("http"):
+        res["http"].pop("_full", None)
     return res
 
 
@@ -410,6 +419,424 @@ def advice(open_ports, web):
     return tips
 
 
+# ----------------------------------------------------------------- version detection
+def mndp_discover(gw, gw_mac, wait=3.0):
+    """MikroTik Neighbor Discovery (UDP 5678): gói trả lời có sẵn phiên bản RouterOS, model, identity."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.bind(("", 5678))
+        s.settimeout(0.3)
+        for dest in (gw, "255.255.255.255"):
+            try:
+                s.sendto(b"\x00\x00\x00\x00", (dest, 5678))
+            except OSError:
+                pass
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            try:
+                data, addr = s.recvfrom(4096)
+            except socket.timeout:
+                continue
+            if len(data) <= 4:
+                continue
+            fields, i = {}, 4
+            while i + 4 <= len(data):
+                t, ln = struct.unpack(">HH", data[i:i + 4])
+                v = data[i + 4:i + 4 + ln]
+                i += 4 + ln
+                if t == 1 and len(v) == 6:
+                    fields["mac"] = ":".join(f"{b:02X}" for b in v)
+                elif t in (5, 7, 8, 12, 16):
+                    fields[{5: "identity", 7: "version", 8: "platform", 12: "board",
+                            16: "interface"}[t]] = v.decode("utf-8", "replace")
+            if addr[0] == gw or (gw_mac and fields.get("mac") == gw_mac):
+                return fields
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None
+
+
+def grab_banner(host, port, timeout):
+    """Đọc lời chào đầu tiên của dịch vụ (FTP/SSH/Telnet)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            data = b""
+            end = time.time() + timeout
+            while len(data) < 2048 and time.time() < end:
+                try:
+                    chunk = s.recv(1024)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                if port == 23:  # trả lời "không" mọi yêu cầu thương lượng Telnet để server in tiếp
+                    reply = b""
+                    for m in re.finditer(rb"\xff([\xfb-\xfe])(.)", chunk, re.S):
+                        # WILL/WONT -> DONT, DO/DONT -> WONT
+                        answer = b"\xfe" if m.group(1) in (b"\xfb", b"\xfc") else b"\xfc"
+                        reply += b"\xff" + answer + m.group(2)
+                    if reply:
+                        s.sendall(reply)
+                data += chunk
+                if port in (21, 22) and b"\n" in data:
+                    break
+            data = re.sub(rb"\xff[\xfb-\xfe].|\xff.", b"", data, flags=re.S)
+            text = data.decode("utf-8", "replace")
+            text = "".join(ch if ch.isprintable() or ch == "\n" else " " for ch in text)
+            text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+            return text[:300] or None
+    except OSError:
+        return None
+
+
+# --- SNMP v2c GET tối giản (BER), chỉ để thử community mặc định
+def _ber_len(n):
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _ber(tag, payload):
+    return bytes([tag]) + _ber_len(len(payload)) + payload
+
+
+def _ber_int(v):
+    return _ber(0x02, v.to_bytes(max(1, (v.bit_length() + 8) // 8), "big", signed=True))
+
+
+def _ber_oid(oid):
+    parts = [int(x) for x in oid.split(".")]
+    out = bytes([40 * parts[0] + parts[1]])
+    for p in parts[2:]:
+        chunk = [p & 0x7F]
+        p >>= 7
+        while p:
+            chunk.insert(0, 0x80 | (p & 0x7F))
+            p >>= 7
+        out += bytes(chunk)
+    return _ber(0x06, out)
+
+
+def _ber_parse(data, i=0):
+    """Trả về list (tag, value_bytes) ở 1 cấp."""
+    items = []
+    while i < len(data):
+        tag = data[i]
+        ln = data[i + 1]
+        i += 2
+        if ln & 0x80:
+            k = ln & 0x7F
+            ln = int.from_bytes(data[i:i + k], "big")
+            i += k
+        items.append((tag, data[i:i + ln]))
+        i += ln
+    return items
+
+
+def snmp_get(host, community, oids, timeout):
+    varbinds = b"".join(_ber(0x30, _ber_oid(o) + b"\x05\x00") for o in oids)
+    pdu = _ber(0xA0, _ber_int(0x4E43) + _ber_int(0) + _ber_int(0) + _ber(0x30, varbinds))
+    msg = _ber(0x30, _ber_int(1) + _ber(0x04, community.encode()) + pdu)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(msg, (host, 161))
+        data, _ = s.recvfrom(8192)
+        top = _ber_parse(_ber_parse(data)[0][1])          # version, community, pdu
+        resp = _ber_parse(top[2][1])                       # reqid, err, idx, varbinds
+        result = []
+        for _, vb in _ber_parse(resp[3][1]):
+            _, (tag, val) = _ber_parse(vb)
+            if tag == 0x04:
+                result.append(val.decode("utf-8", "replace").strip())
+            elif tag in (0x80, 0x81, 0x82):  # noSuchObject / noSuchInstance / endOfMibView
+                result.append(None)
+            else:
+                result.append(val.hex())
+        return result
+    except (OSError, IndexError, ValueError):
+        return None
+    finally:
+        s.close()
+
+
+SNMP_OIDS = ["1.3.6.1.2.1.1.1.0",            # sysDescr
+             "1.3.6.1.4.1.14988.1.1.4.4.0"]  # MikroTik: phiên bản RouterOS
+
+VERSION_PATTERNS = [  # (sản phẩm, regex lấy phiên bản)
+    ("routeros", r"MikroTik\s+v?(\d+\.\d+(?:\.\d+)?(?:(?:beta|rc)\d+)?)"),
+    ("routeros", r"RouterOS\s+v?(\d+\.\d+(?:\.\d+)?(?:(?:beta|rc)\d+)?)"),
+    ("openssh", r"OpenSSH_(\d+\.\d+(?:p\d+)?)"),
+    ("reyeeos", r"ReyeeOS\s+(\d+\.\d+(?:\.\d+)?)"),
+]
+PRODUCT_VENDOR = {"routeros": "MikroTik RouterOS", "reyeeos": "Ruijie Reyee"}
+PRODUCT_NAMES = {"routeros": "MikroTik RouterOS", "openssh": "OpenSSH", "reyeeos": "Ruijie ReyeeOS"}
+MODEL_PATTERN = r"\b((?:RG-)?(?:EW|EG|ES|RAP|EAP)\d{3,5}[A-Z0-9]*(?:-[A-Z0-9]+)*)\b"
+
+
+def detect_versions(gw, mac, vendor_guess, open_ports, web, timeout):
+    """Tìm phiên bản phần mềm của gateway từ mọi nguồn lấy được."""
+    found, banners, sources = [], {}, []
+
+    def add(product, version, source):
+        if not any(f["product"] == product and f["version"] == version for f in found):
+            found.append({"product": product, "version": version, "source": source})
+        elif source not in [f["source"] for f in found]:
+            for f in found:
+                if f["product"] == product and f["version"] == version:
+                    f["source"] += ", " + source
+
+    def scan(text, source):
+        for product, pattern in VERSION_PATTERNS:
+            m = re.search(pattern, text or "", re.I)
+            if m:
+                add(product, m.group(1), source)
+
+    mndp = None
+    if (vendor_guess and "MikroTik" in vendor_guess) or 8291 in open_ports:
+        mndp = mndp_discover(gw, mac)
+        if mndp and mndp.get("version"):
+            add("routeros", mndp["version"].split()[0], "MNDP (UDP 5678)")
+        sources.append("MNDP: " + ("có trả lời" if mndp else "không trả lời"))
+
+    snmp = snmp_get(gw, "public", SNMP_OIDS, timeout)
+    if snmp:
+        sources.append("SNMP community 'public': CÓ trả lời")
+        descr, ros_ver = (snmp + [None, None])[:2]
+        if ros_ver:
+            add("routeros", ros_ver.split()[0], "SNMP")
+        scan(descr, "SNMP sysDescr")
+    else:
+        sources.append("SNMP 'public': không trả lời")
+
+    for port in (21, 22, 23):
+        if port in open_ports:
+            b = grab_banner(gw, port, timeout + 1)
+            if b:
+                banners[port] = b
+                scan(b, f"banner cổng {port}")
+
+    model = None
+    for w in web:
+        h = w.get("http") or {}
+        if "status" not in h:
+            continue
+        pages = [" ".join(str(x) for x in (h.get("server"), h.get("title"), h.get("_body")) if x)]
+        # trang "/" hay chỉ là JS chuyển hướng: đọc thêm trang đăng nhập LuCI / đích Location
+        extra = []
+        if "cgi-bin/luci" in (h.get("_body") or ""):
+            extra.append("/cgi-bin/luci/")
+        loc = h.get("location") or ""
+        m = re.match(r"(?:https?://[^/]*)?(/[^\s]*)", loc)
+        if m and (not loc.startswith("http") or gw in loc):
+            extra.append(m.group(1))
+        for path in dict.fromkeys(extra):
+            page = http_info(gw, w["port"], h["url"].startswith("https"), timeout + 3, path)
+            pages.append(page.get("_full") or "")
+        for text in pages:
+            scan(text, f"trang web cổng {w['port']}")
+            mm = re.search(MODEL_PATTERN, text)
+            model = model or (mm and mm.group(1))
+
+    return {"versions": found, "banners": banners, "mndp": mndp, "snmp_public": snmp,
+            "model": model, "sources": sources}
+
+
+# ----------------------------------------------------------------- CVE
+# Bảng CVE có sẵn (offline). Khoảng phiên bản [từ, đến) lấy theo NVD; None = từ đầu.
+# Chỉ gồm lỗi nghiêm trọng / hay bị khai thác. Muốn đầy đủ & mới nhất: --online-cve.
+CVE_DB_DATE = "2026-12"
+CVE_DB = [
+    {"id": "CVE-2026-86060", "product": "routeros", "cvss": 9.8,
+     "ranges": [("6.0", "6.49.21"), ("7.0", "7.23.4"), ("7.24", "7.24.2")], "ports": [22],
+     "fixed": "6.49.21 / 7.23.4 / 7.24.2",
+     "desc": "Lỗi xử lý tên đăng nhập SSH cho phép leo thang đặc quyền, không cần đăng nhập trước."},
+    {"id": "CVE-2026-67279", "product": "routeros", "cvss": 6.5,
+     "ranges": [("6.0", "6.49.21"), ("7.0", "7.23.4"), ("7.24", "7.24.2")], "ports": [22],
+     "fixed": "6.49.21 / 7.23.4 / 7.24.2",
+     "desc": "SSH: client chưa xác thực có thể mở kênh và chạy lệnh tạo/ghi đè file."},
+    {"id": "CVE-2026-67277", "product": "routeros", "cvss": 8.2,
+     "ranges": [("6.0", "6.49.21"), ("7.0", "7.23.4"), ("7.24", "7.24.2")], "ports": [2000],
+     "fixed": "6.49.21 / 7.23.4 / 7.24.2",
+     "desc": "Bandwidth Test (btest): client chưa xác thực chạy được bài test UDP, rò rỉ bộ nhớ kernel."},
+    {"id": "CVE-2024-54772", "product": "routeros", "cvss": 5.4,
+     "ranges": [("6.43", "6.49.18"), ("7.1", "7.18")], "ports": [8291],
+     "fixed": "6.49.18 / 7.18", "desc": "Winbox: dò được tên tài khoản hợp lệ."},
+    {"id": "CVE-2023-41570", "product": "routeros", "cvss": 5.3,
+     "ranges": [("7.1", "7.12")], "ports": [80, 443],
+     "fixed": "7.12", "desc": "REST API: kiểm soát truy cập sai (bỏ qua danh sách IP cho phép)."},
+    {"id": "CVE-2023-30800", "product": "routeros", "cvss": 7.5,
+     "ranges": [("6.0", "6.49.10")], "ports": [80, 443, 8080],
+     "fixed": "6.49.10", "desc": "Web server (www): làm hỏng heap, crash trang quản trị, không cần đăng nhập."},
+    {"id": "CVE-2023-30799", "product": "routeros", "cvss": 9.1,
+     "ranges": [(None, "6.48.7"), ("6.49", "6.49.7")], "ports": [8291, 80, 443],
+     "fixed": "6.49.7", "desc": "Leo thang admin -> super-admin qua Winbox/HTTP, chạy được mã tuỳ ý (cần tài khoản admin)."},
+    {"id": "CVE-2023-32154", "product": "routeros", "cvss": 7.5,
+     "ranges": [(None, "6.48.7")], "ports": [],
+     "fixed": "6.48.7", "desc": "RADVD (IPv6 Router Advertisement): ghi tràn bộ nhớ, RCE từ cùng mạng, không cần đăng nhập."},
+    {"id": "CVE-2022-45313", "product": "routeros", "cvss": 8.8,
+     "ranges": [(None, "7.5")], "ports": [],
+     "fixed": "7.5", "desc": "Tiến trình hotspot: đọc ngoài vùng nhớ, có thể chạy mã tuỳ ý."},
+    {"id": "CVE-2019-3978", "product": "routeros", "cvss": 7.5,
+     "ranges": [(None, "6.44.6"), ("6.45", "6.45.7")], "ports": [8291],
+     "fixed": "6.44.6 / 6.45.7", "desc": "Qua cổng 8291 ép router gửi truy vấn DNS tới server kẻ tấn công -> đầu độc DNS cache."},
+    {"id": "CVE-2019-3924", "product": "routeros", "cvss": 7.5,
+     "ranges": [(None, "6.42.12"), ("6.43", "6.43.12")], "ports": [8291],
+     "fixed": "6.42.12 / 6.43.12", "desc": "Dùng router làm trung gian gửi request tới WAN/LAN -> vượt firewall, quét mạng."},
+    {"id": "CVE-2018-1156", "product": "routeros", "cvss": 8.8,
+     "ranges": [(None, "6.40.9"), ("6.41", "6.42.7")], "ports": [80, 443, 8080],
+     "fixed": "6.40.9 / 6.42.7", "desc": "Tràn bộ đệm ở giao diện nâng cấp license, chạy mã tuỳ ý (cần đăng nhập)."},
+    {"id": "CVE-2018-14847", "product": "routeros", "cvss": 9.1,
+     "ranges": [(None, "6.42.1")], "ports": [8291],
+     "fixed": "6.42.1", "desc": "Winbox: đọc file tuỳ ý không cần đăng nhập (lấy được file mật khẩu). Bị khai thác hàng loạt."},
+    {"id": "CVE-2017-20149", "product": "routeros", "cvss": 9.8,
+     "ranges": [(None, "6.37.5"), ("6.38", "6.38.5")], "ports": [80, 8080],
+     "fixed": "6.37.5 / 6.38.5", "desc": "Chimay-Red: lỗi web server, chạy mã tuỳ ý không cần đăng nhập. Bị khai thác thực tế."},
+    *[{"id": i, "product": "reyeeos", "cvss": sc, "ranges": [(None, "1.55.1916")], "ports": [80, 443],
+       "fixed": "> 1.55.1915", "desc": "RG-EW: chèn lệnh qua API web (" + fn + "), RCE (cần đăng nhập)."}
+      for i, sc, fn in [("CVE-2021-43163", 9.8, "checkNet"), ("CVE-2021-43159", 8.8, "setSessionTime"),
+                        ("CVE-2021-43160", 8.8, "switchFastDhcp"), ("CVE-2021-43161", 8.8, "doSwitchApi"),
+                        ("CVE-2021-43162", 8.8, "runPackDiagnose"), ("CVE-2021-43164", 8.8, "updateVersion")]],
+    {"id": "CVE-2024-42936", "product": "reyeeos", "cvss": 9.8,
+     "ranges": [("1.300.1422", "1.300.1423")], "ports": [],
+     "fixed": "bản mới hơn 1.300.1422", "desc": "mqlink.elf: RCE qua bản tin MQTT giả mạo."},
+    {"id": "CVE-2023-53881", "product": "reyeeos", "cvss": 9.2,
+     "ranges": [("1.204.1614", "1.204.1615")], "ports": [],
+     "fixed": "bản mới hơn 1.204.1614", "desc": "CWMP (TR-069) không mã hoá: nghe lén / sửa được liên lạc quản lý từ xa."},
+    *[{"id": i, "product": "reyeeos", "cvss": sc, "ranges": [("2.206", "2.320")], "ports": [],
+       "fixed": "2.320", "desc": "Ruijie Cloud / MQTT: " + d}
+      for i, sc, d in [("CVE-2024-47547", 9.3, "cơ chế đổi mật khẩu yếu, vượt xác thực."),
+                       ("CVE-2024-48874", 9.3, "ép proxy của Ruijie gửi request tuỳ ý (SSRF)."),
+                       ("CVE-2024-46874", 9.2, "client MQTT gửi được bản tin tới topic của thiết bị khác."),
+                       ("CVE-2024-52324", 9.2, "hàm nguy hiểm, bản tin MQTT độc chạy lệnh trên thiết bị."),
+                       ("CVE-2024-45722", 8.7, "tính được thông tin đăng nhập MQTT của thiết bị."),
+                       ("CVE-2024-47043", 8.7, "liên kết số serial với SĐT / mật khẩu người dùng."),
+                       ("CVE-2024-47791", 8.7, "đăng ký nghe một phần topic MQTT của Ruijie.")]],
+    {"id": "CVE-2024-6387", "product": "openssh", "cvss": 8.1,
+     "ranges": [(None, "4.4"), ("8.5", "9.8")], "ports": [22],
+     "fixed": "9.8p1", "desc": "regreSSHion: race condition ở sshd (glibc Linux), có thể RCE không cần đăng nhập. "
+                              "Bản distro có thể đã vá ngầm dù số phiên bản cũ."},
+]
+LATEST_HINT = {"routeros": "RouterOS 6.49.21 (long-term v6), 7.23.4 (long-term v7) hoặc 7.24.2+ (stable)",
+               "openssh": "OpenSSH 9.8p1 trở lên (hoặc bản vá của distro)",
+               "reyeeos": "firmware ReyeeOS mới nhất trên Ruijie Cloud / trang hỗ trợ Ruijie"}
+
+# Tra NVD: (từ khoá tìm kiếm, tên product trong CPE)
+NVD_CPE = {"routeros": ("RouterOS", {"routeros"}), "openssh": ("OpenSSH", {"openssh"}),
+           "reyeeos": ("Reyee", {"reyeeos", "reyee_os"})}
+
+
+def vtuple(v):
+    m = re.match(r"\d+(?:\.\d+)*", v or "")
+    t = tuple(int(x) for x in m.group(0).split(".")) if m else ()
+    return t + (0,) * (6 - len(t))
+
+
+def in_ranges(version, ranges):
+    v = vtuple(version)
+    return any((start is None or v >= vtuple(start)) and v < vtuple(end) for start, end in ranges)
+
+
+def cve_offline(versions, open_ports):
+    hits = []
+    for f in versions:
+        for c in CVE_DB:
+            if c["product"] == f["product"] and in_ranges(f["version"], c["ranges"]):
+                exposed = (not c["ports"]) or any(p in open_ports for p in c["ports"])
+                hits.append({**{k: c[k] for k in ("id", "cvss", "fixed", "desc", "ports")},
+                             "product": f["product"], "version": f["version"],
+                             "reachable": exposed, "source": "offline"})
+    hits.sort(key=lambda h: (-h["reachable"], -h["cvss"]))
+    return hits
+
+
+def _nvd_match(version, cpe_match, products):
+    """Phiên bản có nằm trong 1 cpeMatch 'vulnerable' của NVD không."""
+    for x in cpe_match:
+        parts = x.get("criteria", "").split(":")
+        if not x.get("vulnerable") or len(parts) < 6 or parts[4] not in products:
+            continue
+        v = vtuple(version)
+        if parts[5] not in ("*", "-"):
+            if vtuple(parts[5]) == v:
+                return True
+            continue
+        lo_i, lo_e = x.get("versionStartIncluding"), x.get("versionStartExcluding")
+        hi_e, hi_i = x.get("versionEndExcluding"), x.get("versionEndIncluding")
+        if not any((lo_i, lo_e, hi_e, hi_i)):
+            return True  # mọi phiên bản
+        if ((not lo_i or v >= vtuple(lo_i)) and (not lo_e or v > vtuple(lo_e))
+                and (not hi_e or v < vtuple(hi_e)) and (not hi_i or v <= vtuple(hi_i))):
+            return True
+    return False
+
+
+def cve_online(product, version):
+    """Tra NVD 2.0 theo từ khoá sản phẩm rồi tự lọc theo khoảng phiên bản. Chỉ gửi tên sản phẩm."""
+    keyword, products = NVD_CPE[product]
+    url = ("https://services.nvd.nist.gov/rest/json/cves/2.0?resultsPerPage=2000&keywordSearch="
+           + urllib.parse.quote(keyword))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            data = json.load(r)
+    except Exception as e:  # noqa: BLE001
+        return None, str(e)[:120]
+    out = []
+    for v in data.get("vulnerabilities", []):
+        c = v.get("cve", {})
+        matches = [x for cf in c.get("configurations", []) for n in cf.get("nodes", [])
+                   for x in n.get("cpeMatch", [])]
+        if not _nvd_match(version, matches, products):
+            continue
+        metrics = c.get("metrics", {})
+        score = None
+        for k in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+            if metrics.get(k):
+                score = metrics[k][0].get("cvssData", {}).get("baseScore")
+                break
+        desc = next((d["value"] for d in c.get("descriptions", []) if d.get("lang") == "en"), "")
+        out.append({"id": c.get("id"), "cvss": score, "desc": re.sub(r"\s+", " ", desc)[:220],
+                    "product": product, "version": version, "source": "NVD"})
+    out.sort(key=lambda h: -(h["cvss"] or 0))
+    return out, None
+
+
+def vuln_check(args, gw, mac, guess, open_ports, web, tips):
+    det = detect_versions(gw, mac, guess, open_ports, web, args.timeout)
+    if det["snmp_public"]:
+        tips.append("SNMP trả lời với community mặc định 'public': lộ thông tin thiết bị, nên đổi community "
+                    "hoặc chỉ cho phép IP quản trị.")
+    if det["mndp"]:
+        tips.append("MikroTik Neighbor Discovery (MNDP) đang bật trên LAN: lộ model, phiên bản, identity. "
+                    "Nên giới hạn ở interface quản trị (IP > Neighbors > Discovery Settings).")
+    if any(f["product"] == "reyeeos" for f in det["versions"]):
+        tips.append("Trang đăng nhập để lộ phiên bản ReyeeOS cho bất kỳ ai trong LAN.")
+    if args.fw_version:
+        product, _, ver = args.fw_version.rpartition(":")
+        default = ("routeros" if guess and "MikroTik" in guess else
+                   "reyeeos" if guess and "Ruijie" in guess else "")
+        product = product.lower() or default
+        if product in NVD_CPE:
+            det["versions"].insert(0, {"product": product, "version": ver, "source": "nhập tay (--fw-version)"})
+        else:
+            det["error"] = (f"--fw-version: không biết sản phẩm '{product or '?'}'. "
+                            f"Ghi dạng <sản phẩm>:<phiên bản>, sản phẩm hỗ trợ: {', '.join(NVD_CPE)}")
+    det["cves"] = cve_offline(det["versions"], open_ports)
+    if args.online_cve:
+        det["nvd"] = {}
+        for f in det["versions"]:
+            items, err = cve_online(f["product"], f["version"])
+            det["nvd"][f"{f['product']} {f['version']}"] = {"items": items, "error": err}
+    return det
+
+
 # ----------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description="Kiểm tra gateway / firewall / captive portal của mạng hiện tại.")
@@ -419,6 +846,13 @@ def main():
     ap.add_argument("--online-oui", action="store_true",
                     help="tra hãng theo MAC qua api.macvendors.com nếu bảng nội bộ không có (chỉ gửi OUI)")
     ap.add_argument("--json", action="store_true", help="in kết quả dạng JSON")
+    ap.add_argument("--no-vuln", action="store_true",
+                    help="bỏ qua phần dò phiên bản (MNDP, SNMP, banner) và đối chiếu CVE")
+    ap.add_argument("--fw-version", metavar="[SP:]VER",
+                    help="tự nhập phiên bản khi script không dò ra, vd 6.48.6 (MikroTik) hoặc "
+                         "routeros:7.15.3, openssh:8.9p1")
+    ap.add_argument("--online-cve", action="store_true",
+                    help="tra thêm CVE mới nhất trên NVD (chỉ gửi tên sản phẩm + phiên bản)")
     args = ap.parse_args()
 
     gw, iface = default_route()
@@ -439,11 +873,20 @@ def main():
             web = list(ex.map(lambda p: probe_web(gw, p, args.timeout + 3),
                               [p for p in open_ports if p in WEB_PORTS]))
         guess, hints = fingerprint(vendor, open_ports, web)
+        tips = advice(open_ports, web)
         report["gateway_info"] = {
             "mac": mac, "mac_vendor": vendor, "open_ports": open_ports,
-            "web": web, "vendor_guess": guess, "evidence": hints,
-            "advice": advice(open_ports, web),
+            "web": web, "vendor_guess": guess, "evidence": hints, "advice": tips,
         }
+        if not args.no_vuln:
+            det = report["vuln"] = vuln_check(args, gw, mac, guess, open_ports, web, tips)
+            det["online"] = args.online_cve
+            # phiên bản dò được là bằng chứng mạnh nhất về hãng
+            for f in det["versions"]:
+                if f["product"] in PRODUCT_VENDOR and "nhập tay" not in f["source"]:
+                    report["gateway_info"]["vendor_guess"] = PRODUCT_VENDOR[f["product"]]
+                    hints.append(f"phiên bản {PRODUCT_NAMES[f['product']]} {f['version']} lấy từ {f['source']}")
+                    break
 
     if args.json:
         for w in report.get("gateway_info", {}).get("web", []):
@@ -526,11 +969,82 @@ def print_report(r):
         elif w.get("tls_error"):
             print("        => Cổng mở nhưng không vào được bằng trình duyệt.")
 
+    if "vuln" in r:
+        print_vuln(r["vuln"], sec, g)
+
     if g["advice"]:
         sec("GHI CHÚ BẢO MẬT")
         for t in g["advice"]:
             print(f"  - {t}")
     print()
+
+
+def _sev(score):
+    if score is None:
+        return "?"
+    return ("CRITICAL" if score >= 9 else "HIGH" if score >= 7 else
+            "MEDIUM" if score >= 4 else "LOW")
+
+
+def print_vuln(v, sec, g):
+    sec("PHIÊN BẢN & LỖ HỔNG ĐÃ BIẾT (CVE)")
+    print("  Nguồn đã thử:")
+    for s in v["sources"]:
+        print(f"    - {s}")
+    if v.get("mndp"):
+        m = v["mndp"]
+        print(f"    - MNDP: identity={m.get('identity', '-')}, board={m.get('board', '-')}, "
+              f"version={m.get('version', '-')}")
+    for port, b in v["banners"].items():
+        print(f"    - Banner cổng {port}: {b.splitlines()[0][:100]}")
+    if v.get("model"):
+        print(f"    - Model trên trang web: {v['model']}")
+    if v.get("error"):
+        print(f"\n  ! {v['error']}")
+
+    if not v["versions"]:
+        print("\n  Không dò được phiên bản phần mềm của thiết bị (thiết bị không để lộ - đây là cấu hình tốt).")
+        if g.get("vendor_guess") and ("MikroTik" in g["vendor_guess"] or "Ruijie" in g["vendor_guess"]):
+            print("  Xem phiên bản ở màn hình đăng nhập Winbox hoặc System > Resources, rồi chạy lại:")
+            print("      python3 netcheck.py --fw-version 6.48.6            (thay bằng phiên bản thật)")
+            print("      python3 netcheck.py --fw-version 6.48.6 --online-cve   (tra thêm NVD)")
+        else:
+            print("  Nếu biết phiên bản, chạy lại với --fw-version <sản phẩm>:<phiên bản> "
+                  f"(sản phẩm hỗ trợ: {', '.join(NVD_CPE)}).")
+        return
+
+    print("\n  Phiên bản phát hiện:")
+    for f in v["versions"]:
+        print(f"    - {PRODUCT_NAMES.get(f['product'], f['product'])} {f['version']}  (từ {f['source']})")
+
+    print(f"\n  CVE khớp phiên bản (bảng offline, cập nhật {CVE_DB_DATE}):")
+    if not v["cves"]:
+        print("    Không khớp CVE nào trong bảng offline."
+              + ("" if v.get("online") else " Dùng --online-cve để tra đầy đủ trên NVD."))
+    for c in v["cves"]:
+        flag = "" if c["reachable"] else "   [dịch vụ liên quan đang đóng từ LAN]"
+        print(f"    [{_sev(c['cvss']):<8} {c['cvss']:>4}] {c['id']}  -> vá ở {c['fixed']}{flag}")
+        print(f"        {c['desc']}")
+    if v["cves"]:
+        for p in dict.fromkeys(c["product"] for c in v["cves"]):
+            print(f"\n  => Nâng cấp lên {LATEST_HINT.get(p, 'bản mới nhất')}.")
+
+    for key, res in (v.get("nvd") or {}).items():
+        print(f"\n  NVD ({key}):")
+        if res["error"]:
+            print(f"    Lỗi tra NVD: {res['error']}")
+            continue
+        if not res["items"]:
+            print("    NVD không có CVE nào khớp.")
+        offline_ids = {c["id"] for c in v["cves"]}
+        for c in res["items"]:
+            mark = "  (đã có ở trên)" if c["id"] in offline_ids else ""
+            score = "-" if c["cvss"] is None else c["cvss"]
+            print(f"    [{_sev(c['cvss']):<8} {score:>4}] {c['id']}{mark}")
+            if not mark:
+                print(f"        {c['desc']}")
+    print("\n  Lưu ý: đối chiếu theo số phiên bản, chưa khai thác thử. Nhiều CVE chỉ khai thác được khi "
+          "dịch vụ liên quan bật / truy cập được.")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ Bộ script nhỏ để kiểm tra (audit) máy tính và mạng đang kết n�
 |---|---|---|
 | [`usb/`](usb/) | `UsbReport.ps1` | **1 lệnh** in báo cáo đầy đủ lịch sử USB đã từng cắm vào máy (đọc dấu vết Windows tự ghi sẵn, không cần cài trước). |
 | [`usb/`](usb/) | `UsbLogger.ps1` | Cài một tác vụ chạy ngầm ghi log **mỗi lần** cắm/rút USB từ nay về sau, để đếm chính xác. |
-| [`network/`](network/) | `netcheck.py` | **1 lệnh** kiểm tra mạng đang kết nối: gateway, DNS, DHCP, captive portal, đoán hãng firewall/router, cổng quản trị đang mở, trang web quản trị, ghi chú bảo mật. |
+| [`network/`](network/) | `netcheck.py` | **1 lệnh** kiểm tra mạng đang kết nối: gateway, DNS, DHCP, captive portal, đoán hãng firewall/router, cổng quản trị đang mở, trang web quản trị, **phiên bản firmware & lỗ hổng đã biết (CVE)**, ghi chú bảo mật. |
 
 > ⚠️ Chỉ dùng trên máy / mạng của bạn hoặc nơi bạn được giao quyền kiểm tra. Các script USB chỉ **đọc** dữ liệu
 > (riêng `UsbLogger.ps1 -Install` có tạo 1 Scheduled Task và 1 thư mục log, gỡ được bằng `-Uninstall`).
@@ -173,7 +173,7 @@ File log: `C:\ProgramData\UsbLogger\usb_log.csv` (mở bằng Excel được). M
 
 Dùng khi vừa vào một mạng (công ty, khách sạn, quán cà phê, Wi-Fi khách…) và muốn biết nhanh:
 router/firewall là hãng gì, trang quản trị ở đâu, có cổng quản trị nguy hiểm nào mở cho cả LAN không,
-và mạng có captive portal (trang đăng nhập bắt buộc) hay không.
+firmware đang chạy phiên bản nào và **dính những CVE nào**, và mạng có captive portal (trang đăng nhập bắt buộc) hay không.
 
 ### Cách dùng
 
@@ -184,6 +184,9 @@ python3 network/netcheck.py --no-public-ip      # không gọi dịch vụ ngoà
 python3 network/netcheck.py --gateway 192.168.1.1   # kiểm tra IP khác thay vì default gateway
 python3 network/netcheck.py --timeout 1         # timeout mỗi kết nối (giây, mặc định 2)
 python3 network/netcheck.py --online-oui        # tra hãng theo MAC qua api.macvendors.com nếu bảng nội bộ không có
+python3 network/netcheck.py --online-cve        # tra thêm CVE mới nhất trên NVD (khuyên dùng)
+python3 network/netcheck.py --fw-version 6.48.6 # tự nhập phiên bản khi thiết bị không để lộ
+python3 network/netcheck.py --no-vuln           # bỏ qua phần dò phiên bản & CVE
 ```
 
 Trên Windows dùng `py network\netcheck.py` hoặc `python network\netcheck.py`. Không cần quyền Admin/root.
@@ -195,6 +198,9 @@ Trên Windows dùng `py network\netcheck.py` hoặc `python network\netcheck.py`
 | `--no-public-ip` | Không gọi `api.ipify.org`. |
 | `--online-oui` | Nếu MAC gateway không có trong bảng OUI nội bộ, tra qua `api.macvendors.com` (chỉ gửi **3 byte đầu** của MAC, không gửi cả MAC). Mặc định tắt. |
 | `--json` | In toàn bộ kết quả dạng JSON thay vì báo cáo chữ. |
+| `--online-cve` | Ngoài bảng CVE có sẵn, tra thêm **NVD** (cơ sở dữ liệu CVE của NIST) để lấy CVE mới nhất. Chỉ gửi tên sản phẩm (vd `RouterOS`), không gửi IP / MAC / phiên bản. Mặc định tắt. |
+| `--fw-version [SP:]VER` | Tự nhập phiên bản khi script không dò ra (nhiều thiết bị cấu hình tốt sẽ giấu phiên bản). Ví dụ `6.48.6` (khi đã nhận ra MikroTik), `routeros:7.15.3`, `reyeeos:1.300.1422`, `openssh:8.9p1`. |
+| `--no-vuln` | Bỏ qua phần dò phiên bản (MNDP, SNMP, banner, trang đăng nhập) và đối chiếu CVE. |
 
 ### Ví dụ kết quả
 
@@ -247,6 +253,42 @@ Trên Windows dùng `py network\netcheck.py` hoặc `python network\netcheck.py`
   - MikroTik Bandwidth Test (2000) đang mở: tắt nếu không dùng.
 ```
 
+Phần lỗ hổng khi đã biết phiên bản (ví dụ chạy `--fw-version 6.48.6 --online-cve` với router MikroTik ở trên):
+
+```text
+========================================================================
+ PHIÊN BẢN & LỖ HỔNG ĐÃ BIẾT (CVE)
+========================================================================
+  Nguồn đã thử:
+    - MNDP: không trả lời
+    - SNMP 'public': không trả lời
+
+  Phiên bản phát hiện:
+    - MikroTik RouterOS 6.48.6  (từ nhập tay (--fw-version))
+
+  CVE khớp phiên bản (bảng offline, cập nhật 2026-12):
+    [HIGH      8.2] CVE-2026-67277  -> vá ở 6.49.21 / 7.23.4 / 7.24.2
+        Bandwidth Test (btest): client chưa xác thực chạy được bài test UDP, rò rỉ bộ nhớ kernel.
+    [CRITICAL  9.1] CVE-2023-30799  -> vá ở 6.49.7
+        Leo thang admin -> super-admin qua Winbox/HTTP, chạy được mã tuỳ ý (cần tài khoản admin).
+    [MEDIUM    5.4] CVE-2024-54772  -> vá ở 6.49.18 / 7.18
+        Winbox: dò được tên tài khoản hợp lệ.
+    [CRITICAL  9.8] CVE-2026-86060  -> vá ở 6.49.21 / 7.23.4 / 7.24.2   [dịch vụ liên quan đang đóng từ LAN]
+        Lỗi xử lý tên đăng nhập SSH cho phép leo thang đặc quyền, không cần đăng nhập trước.
+    ...
+
+  => Nâng cấp lên RouterOS 6.49.21 (long-term v6), 7.23.4 (long-term v7) hoặc 7.24.2+ (stable).
+
+  NVD (routeros 6.48.6):
+    [CRITICAL  9.2] CVE-2026-86060  (đã có ở trên)
+    [HIGH      7.5] CVE-2018-5951
+        An issue was discovered in Mikrotik RouterOS. Crafting a packet that has a size of 1 byte ...
+    ...
+```
+
+CVE được xếp theo: dịch vụ liên quan **đang mở từ LAN** lên trước, rồi theo điểm CVSS. CVE có ghi
+`[dịch vụ liên quan đang đóng từ LAN]` vẫn là lỗ hổng của phiên bản đó, nhưng từ máy đang chạy script chưa chạm tới được.
+
 ### Nội dung báo cáo
 
 | Mục | Nội dung |
@@ -256,7 +298,8 @@ Trên Windows dùng `py network\netcheck.py` hoặc `python network\netcheck.py`
 | Firewall / router | MAC gateway, hãng theo MAC, **hãng đoán được** kèm bằng chứng |
 | Cổng đang mở | Các cổng quản trị / dịch vụ hay gặp trên router & firewall đang mở trên gateway |
 | Trang web quản trị | Với mỗi cổng web: phiên bản TLS, chứng chỉ (subject, issuer, ngày hết hạn), URL, mã HTTP, header `Server`, tiêu đề trang, chuyển hướng |
-| Ghi chú bảo mật | Telnet/FTP mở, Winbox/RouterOS API mở cho LAN, trang quản trị qua HTTP không mã hoá, TLS 1.0/1.1 lỗi thời… |
+| Phiên bản & lỗ hổng (CVE) | Nguồn đã thử (MNDP, SNMP, banner, trang đăng nhập), model, **phiên bản firmware**, danh sách CVE khớp phiên bản (mức độ, điểm CVSS, bản đã vá, mô tả), bản nên nâng cấp, kết quả NVD nếu dùng `--online-cve` |
+| Ghi chú bảo mật | Telnet/FTP mở, Winbox/RouterOS API mở cho LAN, trang quản trị qua HTTP không mã hoá, TLS 1.0/1.1 lỗi thời, SNMP `public`, MNDP lộ phiên bản… |
 
 ### Cơ chế hoạt động
 
@@ -293,7 +336,26 @@ Trên Windows dùng `py network\netcheck.py` hoặc `python network\netcheck.py`
 
 6. **Đoán hãng:** gom bằng chứng từ MAC, cổng đặc trưng (8291 → MikroTik, 4444 → Sophos, 541/10443 → Fortinet) và từ khoá trong
    chứng chỉ / header `Server` / tiêu đề / nội dung trang (MikroTik, FortiGate, pfSense, OPNsense, Sophos, SonicWall, Palo Alto, UniFi,
-   DrayTek, WatchGuard, Check Point, Zyxel, Cisco, Juniper, OpenWrt, TP-Link). Hãng có nhiều bằng chứng nhất được chọn.
+   DrayTek, WatchGuard, Check Point, Zyxel, Cisco, Juniper, Ruijie Reyee, OpenWrt, TP-Link). Hãng có nhiều bằng chứng nhất được chọn.
+   Nếu bước 7 lấy được phiên bản firmware thì hãng theo phiên bản đó được ưu tiên.
+
+7. **Dò phiên bản firmware** (bỏ qua bằng `--no-vuln`), từ các nguồn không cần đăng nhập:
+
+   | Nguồn | Cách làm | Lấy được |
+   |---|---|---|
+   | **MNDP** (MikroTik Neighbor Discovery, UDP 5678) | Chỉ khi nghi là MikroTik: gửi gói yêu cầu 4 byte `00 00 00 00` tới gateway và broadcast, chờ 3 giây | Phiên bản RouterOS, board, identity |
+   | **SNMP v2c** (UDP 161) | `GET` với community mặc định `public`: `sysDescr` và OID phiên bản RouterOS `1.3.6.1.4.1.14988.1.1.4.4.0` | Mô tả hệ thống, phiên bản |
+   | **Banner** FTP (21), SSH (22), Telnet (23) | Đọc lời chào đầu tiên (Telnet: từ chối mọi thương lượng để server in tiếp) | vd `MikroTik 6.48.6`, `OpenSSH_8.9p1` |
+   | **Trang web quản trị** | Header, tiêu đề, nội dung trang `/`; nếu trang `/` chỉ chuyển hướng thì đọc thêm trang đích (`Location`, `/cgi-bin/luci/`) | vd `RouterOS v6.x`, `ReyeeOS 1.420…`, model `EW1800GX-PRO` |
+
+   Sản phẩm nhận được phiên bản: **MikroTik RouterOS**, **Ruijie ReyeeOS**, **OpenSSH**.
+
+8. **Đối chiếu CVE:**
+   - **Bảng offline** trong script (khoảng phiên bản lấy theo NVD, cập nhật 2026-12): các lỗi nghiêm trọng / từng bị khai thác hàng loạt
+     của RouterOS (Chimay-Red, CVE-2018-14847 Winbox, CVE-2023-30799, lỗi SSH/btest 2026…), ReyeeOS (RCE 2021, lỗi MQTT/cloud 2024…),
+     OpenSSH (regreSSHion CVE-2024-6387). Mỗi CVE ghi kèm cổng dịch vụ liên quan để biết có chạm tới được từ LAN không.
+   - **NVD** (`--online-cve`): tải toàn bộ CVE theo từ khoá sản phẩm qua NVD API 2.0, rồi **tự lọc trên máy** theo khoảng phiên bản
+     trong cấu hình CPE (`versionStart/End Including/Excluding`) của từng CVE. Cách này tránh được việc tên CPE của các hãng không thống nhất.
 
 ### Dữ liệu gửi ra ngoài
 
@@ -303,6 +365,10 @@ Trên Windows dùng `py network\netcheck.py` hoặc `python network\netcheck.py`
 | `captive.apple.com`, `connectivitycheck.gstatic.com`, `www.msftconnecttest.com` | luôn | 1 request HTTP mỗi nơi | — |
 | `api.ipify.org` | mặc định | 1 request HTTPS để lấy IP public | `--no-public-ip` |
 | `api.macvendors.com` | chỉ khi dùng `--online-oui` và bảng nội bộ không có | 3 byte đầu MAC (OUI) | mặc định tắt |
+| Gateway, UDP 161 | mặc định | 1 gói SNMP `GET` với community `public` | `--no-vuln` |
+| Gateway + broadcast `255.255.255.255`, UDP 5678 | chỉ khi nghi là MikroTik | 1 gói MNDP 4 byte | `--no-vuln` |
+| Gateway, cổng 21/22/23 và trang web | khi cổng đó mở | mở kết nối đọc banner, `GET` thêm trang đăng nhập | `--no-vuln` |
+| `services.nvd.nist.gov` | chỉ khi dùng `--online-cve` | từ khoá tên sản phẩm (`RouterOS`, `Reyee`, `OpenSSH`) | mặc định tắt |
 
 User-Agent của mọi request: `netcheck/1.0`.
 
@@ -315,6 +381,12 @@ User-Agent của mọi request: `netcheck/1.0`.
 - Đọc chứng chỉ dùng hàm nội bộ của CPython (`ssl._ssl._test_decode_cert`); trên bản Python khác có thể không hiện subject/issuer.
 - Linux chưa đọc thông tin DHCP. Mạng chỉ có IPv6 chưa được hỗ trợ.
 - Nếu đang bật VPN, default gateway có thể là gateway của VPN.
+- **Phần CVE chỉ đối chiếu theo số phiên bản, không khai thác thử.** Kết quả có thể thừa (CVE chỉ khai thác được khi bật một tính năng cụ thể,
+  hoặc bản distro đã vá ngầm như OpenSSH trên Debian/Ubuntu) hoặc thiếu (hãng chưa có trong danh sách, CVE chưa lên NVD).
+- Thiết bị cấu hình tốt thường **giấu phiên bản** (tắt MNDP/SNMP, trang đăng nhập không ghi phiên bản). Khi đó xem phiên bản trong
+  trang quản trị rồi chạy lại với `--fw-version`.
+- Hiện chỉ nhận phiên bản tự động cho RouterOS, ReyeeOS, OpenSSH. FortiOS, pfSense, Sophos… mới đoán được hãng, chưa lấy được phiên bản.
+- Bảng CVE offline cần cập nhật bằng tay; muốn dữ liệu mới nhất hãy dùng `--online-cve`. NVD giới hạn tốc độ ~5 request / 30 giây khi không có API key.
 
 ---
 
